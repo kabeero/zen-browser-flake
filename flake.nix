@@ -14,7 +14,7 @@
     nixpkgs,
     home-manager,
   }: let
-    linuxSystems = ["x86_64-linux" "aarch64-linux"];
+    linuxSystems = ["x86_64-linux"];
 
     supportedSystems = linuxSystems ++ ["aarch64-darwin"];
 

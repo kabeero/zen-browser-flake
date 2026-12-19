@@ -51,9 +51,7 @@ jobs:
         include:
           - os: ubuntu-latest
             system: x86_64-linux
-          - os: ubuntu-24.04-arm
-            system: aarch64-linux
-          - os: macos-26
+          - os: macos-latest
             system: aarch64-darwin
     runs-on: ${{ matrix.os }}
     steps:
@@ -72,7 +70,6 @@ jobs:
           ' <<<"$CANDIDATE_SOURCES" >sources.json
 
       - uses: cachix/install-nix-action@v32
-      - uses: DeterminateSystems/flakehub-cache-action@main
 
       - name: Build Linux packages
         if: runner.os == 'Linux'
@@ -85,9 +82,14 @@ jobs:
             nix build --no-link -L ".#$package"
           done <packages
 
-      - name: Build and verify Darwin packages
+      - name: Build and verify Darwin packages (ad-hoc signature)
         if: runner.os == 'macOS'
-        run: .github/verify-darwin-signature.sh beta-unwrapped twilight-unwrapped twilight-official-unwrapped
+        run: |
+          for package in beta-unwrapped twilight-unwrapped twilight-official-unwrapped; do
+            pkg=$(nix build --no-link --print-out-paths ".#${package}")
+            name=$(nix eval --raw ".#${package}.applicationName")
+            /usr/bin/codesign --verify --deep --strict "${pkg}/Applications/${name}.app"
+          done
 
   publish:
     name: Publish verified candidate
@@ -119,7 +121,7 @@ jobs:
           git commit -m "$COMMIT_MESSAGE"
           git branch verified-main
 
-          if [[ "$ADVANCE_BETA" == true ]]; then
+          if [[ "$ADVANCE_BETA" == true ]] && git show-ref --verify --quiet refs/remotes/origin/beta; then
             beta_base=$(git rev-parse origin/beta)
             if ! git merge-base --is-ancestor "$beta_base" "$GITHUB_SHA"; then
               echo 'beta diverged from the verified base. Reconcile the branches before advancing the pin.' >&2
@@ -139,10 +141,12 @@ jobs:
         env:
           ADVANCE_BETA: ${{ needs.prepare.outputs.should_advance_beta }}
         run: |
-          if [[ "$ADVANCE_BETA" == true ]]; then
+          if [[ "$ADVANCE_BETA" == true ]] && [[ -f "$RUNNER_TEMP/zen-beta-base" ]]; then
             beta_base=$(cat "$RUNNER_TEMP/zen-beta-base")
             git push --atomic --force-with-lease="refs/heads/beta:$beta_base" origin \
               verified-main:refs/heads/main verified-main:refs/heads/beta
+          elif [[ "$ADVANCE_BETA" == true ]]; then
+            git push origin verified-main:refs/heads/main verified-main:refs/heads/beta
           else
             git push origin verified-main:refs/heads/main
           fi

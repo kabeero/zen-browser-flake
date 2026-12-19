@@ -3,9 +3,9 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-upstream=zen-browser/desktop
-repo=${GITHUB_REPOSITORY:-0xc000022070/zen-browser-flake}
-systems=(x86_64-linux aarch64-linux aarch64-darwin)
+upstream=kabeero/zen-desktop
+repo=${GITHUB_REPOSITORY:-kabeero/zen-browser-flake}
+systems=(x86_64-linux aarch64-darwin)
 
 asset_name() {
     case "$1" in
@@ -63,40 +63,57 @@ prefetch() {
 }
 
 prepare() {
-    local only_check=$1 tags beta_tag beta beta_version beta_sha twilight twilight_version release_tag stamp snapshot
+    local only_check=$1 releases beta beta_version='' beta_sha='' twilight twilight_version='' release_tag='' stamp='' snapshot
     local system asset data name url candidate previous updated source mirror mirrors='{}'
     local beta_targets=() beta_pin_changes=() twilight_targets=()
-    tags=$(gh api "repos/${upstream}/tags")
-    beta_tag=$(jq -ec 'first(.[] | select(.name | test("^([0-9]+[.])+[0-9]+b$")))' <<<"${tags}")
-    beta_version=$(jq -er '.name' <<<"${beta_tag}")
-    beta_sha=$(jq -er '.commit.sha | select(test("^[0-9a-f]{40}$"))' <<<"${beta_tag}")
-    beta=$(gh api "repos/${upstream}/releases/tags/${beta_version}")
-    twilight=$(gh api "repos/${upstream}/releases/tags/twilight-1")
-    twilight_version=$(jq -er '.name | match("([0-9]+[.])+[0-9]+(t|-t[.][0-9]+)").string' <<<"${twilight}")
 
-    # Every platform compares its own asset, even if the release tag never changes.
-    snapshot='[]'
-    for system in "${systems[@]}"; do
-        asset=$(release_asset "${system}" "${twilight}")
-        snapshot=$(jq -c --argjson asset "${asset}" '. + [$asset]' <<<"${snapshot}")
-    done
-    stamp=$(jq -er 'map(.updated_at | fromdateiso8601) | max' <<<"${snapshot}")
-    release_tag=$(printf '%s' "${snapshot}" | sha256sum)
-    release_tag="${twilight_version}-${stamp}-${release_tag:0:12}"
+    releases=$(gh api "repos/${upstream}/releases?per_page=30")
+    beta=$(jq -c 'first(.[] | select(.draft == false and .prerelease == false and .tag_name != "twilight-1")) // null' <<<"${releases}")
+    twilight=$(jq -c 'first(.[] | select(.draft == false and .tag_name == "twilight-1")) // null' <<<"${releases}")
 
     candidate=$(jq -c . sources.json)
-    for system in "${systems[@]}"; do
-        asset=$(release_asset "${system}" "${beta}")
-        if jq -e --arg system "${system}" --arg sha "${beta_sha}" --argjson asset "${asset}" '
-            .variants.beta[$system].sha1 != $sha or .metadata_for.beta.assets[$system] != $asset
-        ' <<<"${candidate}" >/dev/null; then
-            beta_targets+=("${system}")
+
+    if [[ "${beta}" != null ]]; then
+        beta_version=$(jq -er '.tag_name' <<<"${beta}")
+        beta_sha=$(gh api "repos/${upstream}/commits/${beta_version}" --jq '.sha')
+        for system in "${systems[@]}"; do
+            if ! asset=$(release_asset "${system}" "${beta}" 2>/dev/null); then
+                echo "Beta release ${beta_version} has no asset for ${system}; skipping." >&2
+                continue
+            fi
+            if jq -e --arg system "${system}" --arg sha "${beta_sha}" --argjson asset "${asset}" '
+                .variants.beta[$system].sha1 != $sha or .metadata_for.beta.assets[$system] != $asset
+            ' <<<"${candidate}" >/dev/null; then
+                beta_targets+=("${system}")
+            fi
+        done
+    else
+        echo "No non-prerelease beta release found on ${upstream}; skipping beta." >&2
+    fi
+
+    if [[ "${twilight}" != null ]]; then
+        twilight_version=$(jq -er '(.name | try (match("([0-9]+[.])+[0-9]+(t|-t[.][0-9]+)").string) catch "twilight")' <<<"${twilight}")
+
+        # Every platform compares its own asset, even if the release tag never changes.
+        snapshot='[]'
+        for system in "${systems[@]}"; do
+            if ! asset=$(release_asset "${system}" "${twilight}" 2>/dev/null); then
+                echo "Twilight release has no asset for ${system}; skipping." >&2
+                continue
+            fi
+            snapshot=$(jq -c --argjson asset "${asset}" '. + [$asset]' <<<"${snapshot}")
+            if jq -e --arg system "${system}" --argjson asset "${asset}" '.metadata_for.twilight.assets[$system] != $asset' <<<"${candidate}" >/dev/null; then
+                twilight_targets+=("${system}")
+            fi
+        done
+        if [[ "${snapshot}" != '[]' ]]; then
+            stamp=$(jq -er 'map(.updated_at | fromdateiso8601) | max' <<<"${snapshot}")
+            release_tag=$(printf '%s' "${snapshot}" | sha256sum)
+            release_tag="${twilight_version}-${stamp}-${release_tag:0:12}"
         fi
-        asset=$(release_asset "${system}" "${twilight}")
-        if jq -e --arg system "${system}" --argjson asset "${asset}" '.metadata_for.twilight.assets[$system] != $asset' <<<"${candidate}" >/dev/null; then
-            twilight_targets+=("${system}")
-        fi
-    done
+    else
+        echo "No twilight-1 release found on ${upstream}; skipping twilight." >&2
+    fi
 
     if ((${#beta_targets[@]} + ${#twilight_targets[@]} == 0)); then
         output should_update false
@@ -177,6 +194,7 @@ publish_mirrors() {
     if [[ "${mirror_count}" == 0 ]]; then
         return
     fi
+    : "${tag:?missing mirror tag}"
 
     # A previous run may have uploaded verified mirrors before its branch push failed.
     if ! info=$(gh release view --repo "${repo}" "${tag}" --json isDraft,assets); then
@@ -238,7 +256,7 @@ trap 'if [[ -n "${scratch}" ]]; then rm -rf -- "${scratch}"; fi' EXIT
 case "${1:-}" in
     --only-check) prepare true ;;
     --prepare) prepare false ;;
-    --publish-mirrors) publish_mirrors "${CANDIDATE_MIRROR_TAG:?missing mirror tag}" "${CANDIDATE_MIRRORS:?missing mirrors}" ;;
+    --publish-mirrors) publish_mirrors "${CANDIDATE_MIRROR_TAG:-}" "${CANDIDATE_MIRRORS:?missing mirrors}" ;;
     *)
         echo "Usage: $0 --only-check | --prepare | --publish-mirrors" >&2
         exit 2
